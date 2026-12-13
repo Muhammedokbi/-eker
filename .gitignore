@@ -2,3 +2,26 @@ build/
 dist/
 *.spec
 __pycache__/
+LLM/*.gguf
+LLM/**/*.gguf
+LLM/**/*.safetensors
+LLM/Modelfile
+LLM/.yuklendi
+LLM/.niyet_vektorleri.pt
+LLM/model.safetensors
+LLM/hafiza.json
+# Bilge modeli (Hugging Face'ten indirilir, depoya konmaz)
+LLM/.gitattributes
+LLM/1_Pooling/
+LLM/2_Normalize/
+LLM/READMEbilge.md
+LLM/config.json
+LLM/config_sentence_transformers.json
+LLM/modeling_llama_bidirect.py
+LLM/modules.json
+LLM/sentence_bert_config.json
+LLM/special_tokens_map.json
+LLM/tokenizer.json
+LLM/tokenizer_config.json
+bilge_hata.log
+Seker_test.exe

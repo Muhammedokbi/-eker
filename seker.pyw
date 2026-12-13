@@ -12,7 +12,13 @@ import ctypes.wintypes as wt
 import json
 import math
 import os
+import queue
 import random
+import re
+try:
+    import pc_kontrol                  # bilgisayar komutları (uygulama aç, Google'da ara, pencereler…)
+except Exception:
+    pc_kontrol = None
 import subprocess
 import sys
 import threading
@@ -47,6 +53,7 @@ ANIM_FMS = {"sleep": 850, "lick": 170, "stretch": 230, "yawn": 260, "hiss": 150,
             "stand": 650, "scratch_ear": 140}
 ONCE = {"stretch", "yawn", "hiss", "paw_up", "roll"}
 SIZES = {"Küçük": 0.6, "Orta": 0.8, "Büyük": 1.0, "Kocaman": 1.3}
+LLM_DIR = os.path.join(DATA, "LLM")                    # yerel dil modeli (Bilge 9B vb.) buraya konur
 STARTUP_LNK = os.path.join(os.environ.get("APPDATA", ""),
                            r"Microsoft\Windows\Start Menu\Programs\Startup", "Şeker kedi.lnk")
 
@@ -304,6 +311,535 @@ class MediaWatcher:
             if self.proc:
                 self.proc.kill()
         except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- Bilge (LLM klasöründeki model)
+class BilgeBrain:
+    """LLM klasöründeki Bilge-embedding modeliyle yazılanın anlamını çözer:
+    LLM/niyetler.json'daki örnek cümlelerle karşılaştırır, en yakın niyetin
+    hareketini yaptırır ve o niyetin kedi cevaplarından birini söyler. Ollama kullanmaz."""
+    QUERY = "Yönerge: Anlamsal olarak benzer metni getirin\nSorgu: "
+    FALLBACK = ["Mrr? Tam anlayamadım ama seni dinliyorum ♥", "Miyav? Bir daha söyler misin ♥",
+                "Hmm… kedi dilinde bunun karşılığı yok galiba ♥"]
+    MIN_SIM = 0.75                  # bunun altı "anlamadım" (testte doğru eşleşmeler ≥0.84, konu dışı 0.63)
+    IDLE_UNLOAD_S = 15 * 60
+
+    def __init__(self, post):
+        self.post = post
+        self.busy = False
+        self.model = self.tok = None
+        self.intents, self.ex_vecs, self.ex_owner = [], None, []
+        self.mean_pool = True
+        self.last_used = 0.0
+        self.lock = threading.Lock()
+        self.last_intent = None
+        self.pending = None         # onay bekleyen PC komutu (pencere kapatma, kilitleme)
+        self.last = None            # kedinin son cevabı: {"m": ..., "neden": ..., "sonra": ...}
+        self.mem = load_memory()    # LLM/hafiza.json: ad, bilgiler
+
+    def _load(self):
+        if self.model is not None:
+            return
+        if not os.path.exists(os.path.join(LLM_DIR, "config.json")):
+            raise RuntimeError("LLM klasöründe model yok (config.json bulunamadı).")
+        self.post("status", "Bilge yükleniyor…")
+        if FROZEN:
+            add_system_site_packages()
+        try:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+        except ImportError as e:
+            try:
+                import traceback
+                with open(os.path.join(DATA, "bilge_hata.log"), "w", encoding="utf-8") as f:
+                    f.write("".join(traceback.format_exception(e)) + "\n" + "\n".join(sys.path))
+            except Exception:
+                pass
+            raise RuntimeError("Bilge için PyTorch ve transformers gerekli (pip install torch transformers). "
+                               f"Ayrıntı: {e}")
+        self.torch = torch
+        self.tok = AutoTokenizer.from_pretrained(LLM_DIR)
+        self.model = AutoModel.from_pretrained(LLM_DIR, trust_remote_code=True, dtype=torch.bfloat16).eval()
+        try:
+            with open(os.path.join(LLM_DIR, "1_Pooling", "config.json"), encoding="utf-8") as f:
+                self.mean_pool = bool(json.load(f).get("pooling_mode_mean_tokens", True))
+        except Exception:
+            self.mean_pool = True
+        npath = os.path.join(LLM_DIR, "niyetler.json")
+        with open(npath, encoding="utf-8") as f:
+            self.intents = json.load(f)
+        texts, owner = [], []
+        for i, it in enumerate(self.intents):
+            for ex in it.get("ornekler", []):
+                texts.append(ex)
+                owner.append(i)
+        cache = os.path.join(LLM_DIR, ".niyet_vektorleri.pt")
+        key = (os.path.getmtime(npath), os.path.getsize(os.path.join(LLM_DIR, "model.safetensors"))
+               if os.path.exists(os.path.join(LLM_DIR, "model.safetensors")) else 0, len(texts))
+        vecs = None
+        if os.path.exists(cache):                       # örnek cümleler değişmediyse hazır vektörler
+            try:
+                d = torch.load(cache)
+                if tuple(d.get("key", ())) == key:
+                    vecs = d["vecs"]
+            except Exception:
+                vecs = None
+        if vecs is None:
+            self.post("status", "Bilge örnek cümleleri öğreniyor (ilk sefer)…")
+            vecs = self._embed(texts, query=True)
+            try:
+                torch.save({"key": list(key), "vecs": vecs}, cache)
+            except Exception:
+                pass
+        self.ex_vecs = vecs
+        self.ex_owner = owner
+
+    @staticmethod
+    def _log(e):
+        try:
+            import traceback
+            with open(os.path.join(DATA, "bilge_hata.log"), "w", encoding="utf-8") as f:
+                f.write("".join(traceback.format_exception(e)))
+        except Exception:
+            pass
+
+    def preload(self):
+        """Sohbet kutusu açılınca modeli arka planda hazırlar."""
+        def run():
+            try:
+                with self.lock:
+                    self._load()
+                    self.last_used = time.time()
+                self.post("status", "")
+            except Exception as e:
+                self._log(e)
+                self.post("error", str(e))
+        if self.model is None and not self.busy:
+            threading.Thread(target=run, daemon=True).start()
+
+    def _embed(self, texts, query=True):
+        torch = self.torch
+        out = []
+        for i in range(0, len(texts), 16):
+            chunk = [(self.QUERY if query else "") + t for t in texts[i:i + 16]]
+            b = self.tok(chunk, return_tensors="pt", padding=True, truncation=True, max_length=256)
+            b.pop("token_type_ids", None)
+            with torch.no_grad():
+                h = self.model(**b).last_hidden_state.float()
+            m = b["attention_mask"].unsqueeze(-1).float()
+            if self.mean_pool:
+                v = (h * m).sum(1) / m.sum(1)
+            else:
+                v = h[torch.arange(h.size(0)), b["attention_mask"].sum(1) - 1]
+            out.append(torch.nn.functional.normalize(v, dim=-1))
+        return torch.cat(out)
+
+    def understand(self, text):
+        """En yakın niyet ve benzerlik puanı."""
+        with self.lock:
+            self._load()
+            self.last_used = time.time()
+            q = self._embed([text])[0]
+            sims = (self.ex_vecs @ q).tolist()
+        best = {}
+        for sim, i in zip(sims, self.ex_owner):
+            best[i] = max(best.get(i, -1.0), sim)
+        i = max(best, key=best.get)
+        return self.intents[i], best[i]
+
+    def ask(self, history):
+        if self.busy:
+            return
+        self.busy = True
+        threading.Thread(target=self._ask, args=(history[-1]["content"],), daemon=True).start()
+
+    # --- hafıza: adını ve anlatılanları aklında tutar
+    NAME_SET = re.compile(r"(?:benim\s+)?(?:ad[ıi]m|ismim)\s+([A-Za-zÇĞİÖŞÜçğıöşü]+)", re.I)
+    FACT_SET = re.compile(r"(?:benim\s+)?(?:en\s+)?sevdi[ğg]im\s+(\w+)\s+(\w+)", re.I)
+    QWORDS = {"ne", "neydi", "nedir", "hangisi", "kim", "mi", "mı"}
+
+    def _memory_reply(self, text):
+        t = text.strip().rstrip("?.! ")
+        m = self.NAME_SET.search(t)
+        if m and m.group(1).lower() not in self.QWORDS:
+            name = m.group(1).capitalize()
+            self.mem["ad"] = name
+            save_memory(self.mem)
+            return {"m": f"Memnun oldum {name}! Adını aklımda tutuyorum ♥",
+                    "neden": "Çünkü sevdiğim insanların adını unutmam ♥"}, "Mutlu olsun"
+        m = self.FACT_SET.search(t)
+        if m:
+            what, val = m.group(1).lower(), m.group(2)
+            if val.lower() in self.QWORDS:
+                known = self.mem.get("bilgiler", {}).get(what)
+                if known:
+                    return {"m": f"En sevdiğin {what} {known}! Unutur muyum hiç ♥"}, "Mutlu olsun"
+                return {"m": f"Bunu daha söylemedin ki! Söylersen aklımda tutarım ♥"}, None
+            self.mem.setdefault("bilgiler", {})[what] = val
+            save_memory(self.mem)
+            return {"m": f"Not ettim: en sevdiğin {what} {val} ♥ Unutmam!",
+                    "neden": "Çünkü seni tanımak istiyorum ♥"}, "Mutlu olsun"
+        return None, None
+
+    def _fmt(self, r):
+        r = {"m": r} if isinstance(r, str) else dict(r)
+        ad = self.mem.get("ad")
+        for k in r:
+            r[k] = r[k].replace("{ad}", (" " + ad) if ad else "")
+        return r
+
+    def _special(self, kind):
+        last = self.last
+        if kind == "adim_ne":
+            ad = self.mem.get("ad")
+            return {"m": f"Sen {ad}'sın, hiç unutur muyum ♥" if ad else
+                    "Daha söylemedin ki! \"Benim adım …\" diye yazarsan aklımda tutarım ♥"}
+        if not last:
+            return {"m": "Hmm, neyi soruyorsun? Daha yeni konuşmaya başladık ♥"}
+        if kind == "tekrar":
+            return {"m": "Az önce \"" + last["m"] + "\" demiştim ♥"}
+        if last.get(kind):
+            asked = last.setdefault("_sorulan", [])
+            if kind in asked:                            # aynı soru tekrar gelirse
+                return {"m": "Dedim ya: " + last[kind][0].lower() + last[kind][1:]}
+            asked.append(kind)
+            return {"m": last[kind]}
+        short = last["m"] if len(last["m"]) <= 40 else last["m"][:38] + "…"
+        generic = {
+            "neden": f"\"{short}\" dedim çünkü… kediyim işte, biz böyle hissederiz ♥",
+            "gercekten": "Gerçekten! Kediler yalan söylemez, miyav ♥",
+            "sonra": "Sonrası mı? Biraz mırlarım, biraz uyurum, sonra yine seninle konuşurum ♥",
+        }
+        return {"m": generic.get(kind, random.choice(self.FALLBACK))}
+
+    YES = re.compile(r"^(evet|olur|tamam|kapat|yap|tabi|tabii|aynen|e)\b", re.I)
+
+    def _pc(self, text):
+        """Bilgisayar komut(lar)ı ise sırayla uygular; (cevap, hareket) döner, değilse (None, None)."""
+        if pc_kontrol is None:
+            return None, None
+        if self.pending is not None:
+            cmd, self.pending = self.pending, None
+            rest, self.pending_rest = getattr(self, "pending_rest", []), []
+            if self.YES.match(text.strip()):
+                results = [pc_kontrol.execute(cmd, confirmed=True)]
+            else:
+                results = [pc_kontrol.Result("Peki, dokunmuyorum miyav ♥")]
+            for c in rest:                            # zincirin kalanı ("…kapatıp discordu aç")
+                time.sleep(0.8)
+                results.append(pc_kontrol.execute(c))
+        else:
+            if hasattr(pc_kontrol, "parse_all"):
+                cmds = pc_kontrol.parse_all(text)
+            else:
+                cmd = pc_kontrol.parse(text)
+                cmds = [cmd] if cmd else []
+            if not cmds:
+                return None, None
+            results = []
+            for i, cmd in enumerate(cmds):
+                if i:
+                    time.sleep(0.8)               # önceki pencere açılsın
+                res = pc_kontrol.execute(cmd)
+                if cmd.kind == "web_search" and cmd.extra == "soru" and not res.needs_confirm:
+                    res.reply = "Bunu bilmiyorum ama Google'da aradım, bak ♥"
+                results.append(res)
+                if res.needs_confirm:
+                    self.pending, self.pending_rest = cmd, cmds[i + 1:]
+                    break
+        action = None
+        for res in results:
+            if res.later:
+                self.post("later", res.later)
+            action = res.action or action
+        seen, parts = set(), []
+        for res in results:
+            if res.reply not in seen:
+                seen.add(res.reply)
+                parts.append(res.reply)
+        return {"m": " ".join(parts)}, action
+
+    FOLLOW = {
+        "neden": re.compile(r"\b(neden|niye|niçin|nicin|sebebi|sebep|nedeni|niye ki|nasıl yani)\b", re.I),
+        "gercekten": re.compile(r"\b(gerçekten|gercekten|ciddi misin|emin misin|sahi|şaka mı|yalan)\b", re.I),
+        "sonra": re.compile(r"^(sonra|peki sonra|başka|devam|daha fazla)\b", re.I),
+    }
+
+    @staticmethod
+    def _stems(t):
+        return {w[:4] for w in re.findall(r"\w+", t.lower()) if len(w) >= 4}
+
+    def _follow_up(self, text):
+        """Son cevaba dönük soru mu? ("neden uykun var", "uykun geldiğini söyledin neden")"""
+        if not self.last:
+            return None
+        words = re.findall(r"\w+", text.lower())
+        for kind, rx in self.FOLLOW.items():
+            if not rx.search(text):
+                continue
+            topic = " ".join(v for v in self.last.values() if isinstance(v, str))
+            related = self._stems(text) & self._stems(topic)
+            if len(words) <= 2 or related:
+                return self._special(kind)
+            # Aynı konuyu mu soruyor? ("acıktın mı" → "niye hep açsın") Bilge'ye sor.
+            intent, sim = self.understand(rx.sub(" ", text))
+            if self.last_intent and intent.get("ad") == self.last_intent and sim >= 0.6:
+                return self._special(kind)
+        return None
+
+    def _ask(self, text):
+        try:
+            first = self.model is None
+            reply, action = self._pc(text)
+            if reply is not None:
+                self.last, self.last_intent = reply, None
+            if reply is None:
+                reply, action = self._follow_up(text), None       # konu değişmez, self.last kalır
+            if reply is None:
+                reply, action = self._memory_reply(text)
+                if reply is not None:
+                    self.last, self.last_intent = reply, None
+            if reply is None:
+                intent, sim = self.understand(text)
+                if first:
+                    self.post("status", "")
+                if sim >= self.MIN_SIM and intent.get("pc") and pc_kontrol is not None:
+                    res = pc_kontrol.execute(pc_kontrol.Command(intent["pc"], intent.get("pc_arg", "")))
+                    if res.needs_confirm:
+                        self.pending = pc_kontrol.Command(intent["pc"], intent.get("pc_arg", ""))
+                    if res.later:
+                        self.post("later", res.later)
+                    reply, action = {"m": res.reply}, res.action
+                    self.last = reply
+                elif sim >= self.MIN_SIM and intent.get("ozel"):
+                    reply, action = self._special(intent["ozel"]), None     # son konuşmaya göre cevap
+                elif sim >= self.MIN_SIM:
+                    reply = self._fmt(random.choice(intent.get("cevaplar") or self.FALLBACK))
+                    action = intent.get("eylem")
+                    self.last, self.last_intent = reply, intent.get("ad")
+                else:
+                    reply, action = {"m": random.choice(self.FALLBACK)}, None
+            for w in reply["m"].split(" "):             # yazıyormuş gibi kelime kelime
+                self.post("token", w + " ")
+                time.sleep(0.06)
+            self.post("done", None)
+            if action:
+                self.post("action", action)
+        except Exception as e:
+            self.post("error", str(e))
+        finally:
+            self.busy = False
+
+    def maybe_unload(self):
+        """Uzun süre sohbet edilmezse modeli bellekten çıkarır (yaklaşık 2,5 GB)."""
+        if self.model is not None and not self.busy and time.time() - self.last_used > self.IDLE_UNLOAD_S:
+            with self.lock:
+                self.model = self.tok = None
+                self.ex_vecs = None
+            import gc
+            gc.collect()
+
+    def stop(self):
+        pass
+
+
+def add_system_site_packages():
+    """Exe'de PyTorch gömülü değil (çok büyük); bilgisayarda aynı sürüm Python kuruluysa onun paketlerini kullan."""
+    tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
+    roots = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Python", tag),
+             os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), tag),
+             os.path.join("C:\\", tag)]
+    for root in roots:
+        sp = os.path.join(root, "Lib", "site-packages")
+        if os.path.isdir(os.path.join(sp, "torch")) and sp not in sys.path:
+            # PyTorch'un kullandığı ama exe'de olmayan standart kütüphane modülleri için Lib ve DLLs de eklenir
+            for extra in (sp, os.path.join(root, "Lib"), os.path.join(root, "DLLs")):
+                if os.path.isdir(extra) and extra not in sys.path:
+                    sys.path.append(extra)
+            # exe'ye kısmen gömülmüş standart paketler (ctypes, unittest…) eksik alt modülleri sistemden bulsun
+            lib = os.path.join(root, "Lib")
+            for name, mod in list(sys.modules.items()):
+                pth = getattr(mod, "__path__", None)
+                cand = os.path.join(lib, *name.split("."))
+                if pth is not None and "." not in name and os.path.isdir(cand):
+                    try:
+                        if cand not in list(pth):
+                            pth.append(cand)
+                    except Exception:
+                        pass
+            if hasattr(os, "add_dll_directory"):     # python3.dll, python3t.dll ve torch DLL'leri
+                for dll in (root, os.path.join(root, "abi3t-compat"), os.path.join(sp, "torch", "lib")):
+                    if os.path.isdir(dll):
+                        os.add_dll_directory(dll)
+            return True
+    return False
+
+
+MEMORY_FILE = os.path.join(LLM_DIR, "hafiza.json")
+
+
+def load_memory():
+    try:
+        with open(MEMORY_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_memory(mem):
+    try:
+        os.makedirs(LLM_DIR, exist_ok=True)
+        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(mem, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+class Hotkey:
+    """Ctrl+Ş kısayolunu her yerde dinler (Windows RegisterHotKey)."""
+    WM_HOTKEY, MOD_CONTROL, MOD_NOREPEAT = 0x0312, 0x2, 0x4000
+
+    def __init__(self, post):
+        self.post = post
+        self.ok = False
+        self.tid = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        vk = user32.VkKeyScanW(ord("ş"))
+        vk = vk & 0xFF if vk not in (-1, 0xFFFF) else 0xBA        # Türkçe Q klavyede Ş = OEM_1
+        self.ok = bool(user32.RegisterHotKey(None, 1, self.MOD_CONTROL | self.MOD_NOREPEAT, vk))
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == self.WM_HOTKEY:
+                self.post("hotkey", None)
+
+    def stop(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, 0x0012, 0, 0)   # WM_QUIT
+
+
+class ChatBox:
+    """Kedinin üstünde açılan sohbet kutusu: üstte cevaplar, altta yazma yeri."""
+    BG, INK, LINE, SOFT = "#fffaf3", "#5c3e30", "#5c3e30", "#a58a7a"
+
+    def __init__(self, app, cat):
+        self.app, self.cat = app, cat
+        size = app.art.size
+        self.fs = 9 if size < 0.75 else (10 if size < 1.1 else 11)
+        self.w = int(max(250, min(460, app.art.W * 1.35)))
+        self.lines = 6 if size < 0.75 else (8 if size < 1.1 else 10)
+        self.win = tk.Toplevel(app.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.config(bg=self.LINE)
+        inner = tk.Frame(self.win, bg=self.BG, padx=8, pady=6)
+        inner.pack(padx=2, pady=2, fill="both", expand=True)
+        top = tk.Frame(inner, bg=self.BG)
+        top.pack(fill="x")
+        tk.Label(top, text="♥ Şeker ile sohbet", bg=self.BG, fg=self.INK,
+                 font=("Segoe UI", self.fs, "bold")).pack(side="left")
+        close = tk.Label(top, text="✕", bg=self.BG, fg=self.SOFT, font=("Segoe UI", self.fs, "bold"), cursor="hand2")
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda e: self.app.toggle_chat())
+        self.out = tk.Text(inner, height=self.lines, wrap="word", bg=self.BG, fg=self.INK, bd=0,
+                           highlightthickness=0, font=("Segoe UI", self.fs), cursor="arrow")
+        self.out.pack(fill="both", expand=True, pady=(4, 6))
+        self.out.tag_config("me", foreground="#2f6f9f", font=("Segoe UI", self.fs, "bold"))
+        self.out.tag_config("cat", foreground=self.INK, font=("Segoe UI", self.fs, "bold"))
+        self.out.tag_config("info", foreground=self.SOFT, font=("Segoe UI", self.fs - 1, "italic"))
+        box = tk.Frame(inner, bg=self.LINE)
+        box.pack(fill="x")
+        self.entry = tk.Entry(box, bg="white", fg=self.INK, bd=0, insertbackground=self.INK,
+                              font=("Segoe UI", self.fs), relief="flat")
+        self.entry.pack(fill="x", padx=1, pady=1, ipady=4)
+        self.entry.bind("<Return>", self.send)
+        self.entry.bind("<Escape>", lambda e: self.app.toggle_chat())
+        self.out.config(state="disabled")
+        self.history = []
+        self.streaming = False
+        self.reply = ""
+        if app.chat_log:
+            for role, text in app.chat_log[-8:]:
+                self.write(("Sen: " if role == "user" else "Şeker: "), "me" if role == "user" else "cat")
+                self.write(text + "\n")
+            self.history = [{"role": r, "content": t} for r, t in app.chat_log]
+        else:
+            self.write("Miyav! Bir şey yaz, Enter ile gönder. Esc ya da Ctrl+Ş kapatır.\n", "info")
+        self.place()
+        self.win.after(60, self.focus)
+
+    def focus(self):
+        try:
+            self.win.focus_force()
+            self.entry.focus_set()
+        except tk.TclError:
+            pass
+
+    def write(self, text, tag=None):
+        self.out.config(state="normal")
+        self.out.insert("end", text, tag)
+        self.out.see("end")
+        self.out.config(state="disabled")
+
+    def send(self, e=None):
+        text = self.entry.get().strip()
+        if not text or self.streaming:
+            return
+        self.entry.delete(0, "end")
+        self.write("Sen: ", "me")
+        self.write(text + "\n")
+        self.history.append({"role": "user", "content": text})
+        self.app.chat_log.append(("user", text))
+        self.app.save_chat()
+        self.write("Şeker: ", "cat")
+        self.streaming, self.reply = True, ""
+        self.cat.talk(True)
+        self.app.llm.ask(self.history)
+
+    def on_event(self, kind, val):
+        if kind == "status":
+            if val:
+                self.write("(" + val + ")\n", "info")
+        elif kind == "token":
+            self.reply += val
+            self.write(val)
+        elif kind == "action":
+            pass
+        elif kind in ("done", "error"):
+            if kind == "error":
+                self.write("(" + val + ")", "info")
+            elif self.reply.strip():
+                self.history.append({"role": "assistant", "content": self.reply.strip()})
+                self.app.chat_log.append(("assistant", self.reply.strip()))
+                self.app.save_chat()
+            self.write("\n")
+            self.streaming = False
+            self.cat.talk(False)
+
+    def place(self):
+        try:
+            self.win.update_idletasks()
+            h = self.win.winfo_reqheight()
+        except tk.TclError:
+            return
+        l, t, r, b = self.app.area()
+        art = self.app.art
+        x = int(min(max(self.cat.x - self.w / 2, l + 4), r - self.w - 4))
+        y = int(self.cat.y - art.height(self.cat.anim) - h - 14)
+        if y < t + 4:
+            y = int(min(self.cat.y + 6, b - h - 4))
+        g = "%dx%d+%d+%d" % (self.w, h, x, y)
+        if g != getattr(self, "_g", None):
+            self._g = g
+            self.win.geometry(g)
+
+    def destroy(self):
+        try:
+            self.win.destroy()
+        except tk.TclError:
             pass
 
 
@@ -1117,6 +1653,7 @@ class Cat:
     def on_menu(self, e):
         m = tk.Menu(self.win, tearoff=0)
         m.add_command(label="Sev ♥", command=lambda: self.on_release_click())
+        m.add_command(label="Sohbet et (Ctrl+Ş)", command=lambda: self.app.toggle_chat(self))
         m.add_command(label="Uyut", command=lambda: self.play(
             [S("loaf", 2500, breath=0.014),
              S("sleep", R(60000, 120000), breath=0.022, sleep=True, say="z z", say_ms=10 ** 9)]))
@@ -1145,6 +1682,16 @@ class Cat:
         m.add_command(label="Bu kediyi kapat", command=self.close)
         m.add_command(label="Hepsini kapat", command=self.app.quit)
         m.tk_popup(e.x_root, e.y_root)
+
+    def talk(self, on):
+        """Sohbet açıkken yerinde oturur; cevap gelirken ağzını oynatır."""
+        if self.mode != "ground":
+            return
+        if on:
+            anim = "sing" if self.app.art.nframes("sing") >= 4 else "happy"
+            self.play([S(anim, 10 ** 9, fms=260, chat=True)])
+        else:
+            self.play([S("sit", 10 ** 9, breath=0.01, chat=True)])
 
     def actions(self):
         """Menüdeki her hareket: (ad, plan üreten fonksiyon, kendi kendine seçilme ağırlığı)."""
@@ -1395,7 +1942,7 @@ class Cat:
     def look_at_cursor(self):
         """Otururken fare hareket ederse yavaşça ona doğru döner."""
         st = self.step or {}
-        if st.get("move") or st.get("sleep") or self.anim not in ("sit", "sit_side", "loaf", "stand"):
+        if st.get("move") or st.get("sleep") or st.get("chat") or self.anim not in ("sit", "sit_side", "loaf", "stand"):
             return
         try:
             px, py = self.win.winfo_pointerxy()
@@ -1410,7 +1957,8 @@ class Cat:
             self.last_turn = self.t                          # kelebeği gözüyle takip eder
             self.turn_to(1 if bf.x > self.x else -1)
             return
-        if self.app.game_on() or self.app.calm_var.get() or self.pet_t > 0 or self.t - self.last_click < 3000:
+        if self.app.game_on() or self.app.calm_var.get() or self.app.chat or self.pet_t > 0 \
+                or self.t - self.last_click < 3000:
             return
         dx, dy = px - self.x, py - self.y
         head = self.app.art.height(self.anim)
@@ -1544,6 +2092,11 @@ class App:
         self._was_idle = False
         self._idle_t = 0
         self.media = MediaWatcher()
+        self.ui_q = queue.Queue()
+        self.llm = BilgeBrain(lambda k, v: self.ui_q.put(("llm", k, v)))
+        self.hotkey = Hotkey(lambda k, v: self.ui_q.put(("hotkey", k, v)))
+        self.chat = None
+        self.chat_log = [tuple(x) for x in load_memory().get("gecmis", [])][-40:]
         self.cats = []
         for _ in range(max(1, int(self.settings.get("cats", 1)))):
             self.add_cat()
@@ -1555,6 +2108,85 @@ class App:
         if self._area is None or self._area_t <= 0:
             self._area, self._area_t = work_area(), 2000
         return self._area
+
+    def toggle_chat(self, cat=None):
+        if self.chat:
+            self.chat.destroy()
+            self.chat = None
+            c = self.chat_cat
+            if c in self.cats and c.mode == "ground":
+                c.play([S("sit", R(4000, 8000), breath=0.01)])
+            return
+        if not self.cats:
+            return
+        c = cat or self.cats[0]
+        self.chat_cat = c
+        if pc_kontrol is not None:
+            pc_kontrol.remember_foreground()      # "şunu yaz: …" bu pencereye yazar
+        c.hide_bubble()
+        if c.mode == "ground":
+            c.play((self.tr_sit(c)) + [S("sit", 10 ** 9, breath=0.01, chat=True)], say="Miyav? ♥")
+        self.chat = ChatBox(self, c)
+        self.llm.preload()
+
+    @staticmethod
+    def tr_sit(c):
+        p = POSTURE.get(c.anim, 1)
+        return c.tr("sit_down") if p >= 2 else (c.tr("sit_up") if p == 0 else [])
+
+    def remind(self, msg):
+        """Hatırlatıcı zamanı geldi: kedi söyler, sohbet açıksa oraya da yazar."""
+        if self.chat:
+            self.chat.write("Şeker: ", "cat")
+            self.chat.write(msg + "\n")
+        c = getattr(self, "chat_cat", None) or (self.cats[0] if self.cats else None)
+        if c in self.cats and c.mode == "ground":
+            c.play([S("happy", 1500, say=msg, say_ms=9000), S("sit", 8000, breath=0.01)])
+
+    def save_chat(self):
+        mem = self.llm.mem
+        mem["gecmis"] = [list(x) for x in self.chat_log[-40:]]
+        save_memory(mem)
+
+    def do_action(self, label):
+        """Bilge'nin anladığı komutu kediye yaptırır (sohbet kutusu açık kalır)."""
+        c = getattr(self, "chat_cat", None) or (self.cats[0] if self.cats else None)
+        if c is None or c not in self.cats:
+            return
+        if label == "Kelebek getir":
+            self.spawn_butterfly()
+            return
+        if label == "Rahat bıraksın":
+            self.calm_var.set(True)
+            self.toggle_calm()
+            return
+        if label == "Oyun modu":
+            self.game_var.set(True)
+            self.toggle_game()
+            return
+        if label == "Uyusun":
+            steps = [S("loaf", 2000, breath=0.014), S("sleep", R(60000, 120000), breath=0.022, sleep=True)]
+        else:
+            fn = {l: f for l, f, _w in c.actions()}.get(label)
+            steps = fn() if fn else None
+        if steps and c.mode == "ground":
+            c.play(steps)
+
+    def drain(self):
+        while True:
+            try:
+                src, kind, val = self.ui_q.get_nowait()
+            except queue.Empty:
+                break
+            if src == "hotkey":
+                self.toggle_chat()
+            elif src == "llm" and kind == "later":
+                sec, msg = val
+                self.root.after(int(sec * 1000), lambda m=msg: self.remind(m))
+            elif src == "llm" and kind == "action":
+                self.do_action(val)
+            elif src == "llm" and self.chat:
+                self.chat.on_event(kind, val)
 
     def game_on(self):
         return bool(self.fullscreen) or self.game_var.get()
@@ -1679,6 +2311,15 @@ class App:
                     c.play(steps or [S("happy", 2000, breath=0.015, say="Hoş geldin! ♥"),
                                      S("sit", R(6000, 10000), breath=0.01)])
             self._was_idle = idle > 120000
+        self.drain()
+        if random.random() < 0.002:
+            self.llm.maybe_unload()
+        if self.chat:
+            if self.chat_cat not in self.cats:
+                self.chat.destroy()
+                self.chat = None
+            else:
+                self.chat.place()
         if random.random() < 0.02:
             for c in self.cats:
                 c.win.attributes("-topmost", True)
@@ -1686,6 +2327,8 @@ class App:
 
     def quit(self):
         self.media.stop()
+        self.llm.stop()
+        self.hotkey.stop()
         self.settings["cats"] = max(1, len(self.cats))
         save_settings(self.settings)
         self.root.destroy()

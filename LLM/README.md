@@ -41,3 +41,27 @@ pip install pyinstaller
 python -m PyInstaller --noconfirm --onefile --windowed --name Seker --icon seker.ico --add-data "sprites/base;sprites/base" --exclude-module scipy seker.pyw
 ```
 Çıktı `dist/Seker.exe`; ayarlar exe'nin yanında `ayarlar.json` olarak tutulur.
+
+## Kedinin yerel yapay zekâsı (Ctrl+Ş sohbet) — Bilge, Ollama'sız
+- Herhangi bir yerde **Ctrl+Ş** (ya da sağ tık > "Sohbet et") kedinin üstünde sohbet kutusu açar/kapatır.
+- Bu klasördeki model **Bilge-embedding-1B** (TÜBİTAK BİLGEM). Doğrudan `transformers` + `torch` ile, uygulamanın içinde çalışır (Ollama yok).
+- Test sonucu: model metin üretmeye zorlanınca cümle kurmuyor (tekrarlayan/ilgili kelimeler). Anlam eşleştirmede ise çok iyi.
+  Bu yüzden kedi yazılanı `niyetler.json` içindeki örnek cümlelerle karşılaştırır, en yakın niyetin hareketini yapar
+  ("uyu" → uyur, "şarkı söyle" → söyler) ve o niyetin cevaplarından birini söyler. Benzerlik 0.75'in altındaysa "anlamadım" der.
+- Yeni komut/cevap eklemek için `niyetler.json` düzenlenir (`eylem` = sağ tık "Ne yapsın?" menüsündeki ad, ya da
+  `Uyusun`, `Kelebek getir`, `Rahat bıraksın`, `Oyun modu`). Örnek vektörleri `.niyet_vektorleri.pt` içinde önbelleklenir.
+- Gerekenler: `pip install torch --index-url https://download.pytorch.org/whl/cpu` ve `pip install transformers`.
+- Model ~2,5 GB RAM kullanır; sohbet kutusu açılınca yüklenir, 15 dk kullanılmazsa bellekten çıkarılır.
+- Büyük model dosyaları `.gitignore` ile GitHub'a gönderilmez.
+
+## Bilgisayar kontrolü (Ctrl+Ş sohbetinden)
+`pc_kontrol.py` (Codex / gpt-6.3-astra ile yazıldı, Claude tarafından incelenip test edildi). Örnekler:
+"googleda X ara", "googlede tarayıcıyı aç ve X yaz", "youtube'da X aç", "whatsapp'ı aç", "indirilenleri aç",
+"chrome'u kapatıp discordu açar mısın", "not defterine X yaz", "şunu yaz: X", "5 dakika sonra su içmeyi hatırlat",
+"sesi kıs", "sonraki şarkı", "ss al", "saat kaç", "hangi uygulamalar açık", "neler yapabilirsin".
+Kedinin bilmediği bilgi soruları ("X kim", "X nedir") Google'da aranır. Pencere kapatma ve kilitleme onay ister;
+rastgele komut çalıştırma, dosya silme ve bilgisayarı kapatma bilerek yoktur. Testler: `python -m unittest discover -s tests`.
+
+## Exe ve Bilge
+Exe'ye PyTorch gömülmez (çok büyük). Bilgisayarda Python 3.15 + `torch` + `transformers` kuruluysa exe onları kullanır.
+Bilge model dosyaları exe'nin yanındaki `LLM/` klasörüne konur (Hugging Face: Bilge-embedding-1B).
