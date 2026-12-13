@@ -22,9 +22,11 @@ import tkinter as tk
 import numpy as np
 from PIL import Image, ImageFilter, ImageTk
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)                # Windows .exe olarak paketlendiyse
+HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.dirname(sys.executable) if FROZEN else HERE      # ayarlar exe'nin yanında durur
 BASE = os.path.join(HERE, "sprites", "base")
-SETTINGS = os.path.join(HERE, "ayarlar.json")
+SETTINGS = os.path.join(DATA, "ayarlar.json")
 KEY = "#010203"                               # ekranda şeffaf olan renk
 TICK = 20                                     # ms (50 fps)
 EDGE = np.array([92, 62, 48], np.float32)     # yarı saydam kenarların karıştığı renk
@@ -128,13 +130,17 @@ def save_settings(s):
 
 def set_startup(on):
     if on:
-        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        if not os.path.exists(pyw):
-            pyw = sys.executable
         q = lambda s: s.replace("'", "''")
+        if FROZEN:
+            target, args = sys.executable, ""
+        else:
+            target = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            if not os.path.exists(target):
+                target = sys.executable
+            args = '"' + os.path.abspath(__file__) + '"'
         script = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{q(STARTUP_LNK)}');"
-                  f"$s.TargetPath='{q(pyw)}';$s.Arguments='\"{q(os.path.abspath(__file__))}\"';"
-                  f"$s.WorkingDirectory='{q(HERE)}';$s.Save()")
+                  f"$s.TargetPath='{q(target)}';$s.Arguments='{q(args)}';"
+                  f"$s.WorkingDirectory='{q(DATA)}';$s.Save()")
         enc = base64.b64encode(script.encode("utf-16-le")).decode()
         subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", enc],
                        creationflags=0x08000000, timeout=20)
